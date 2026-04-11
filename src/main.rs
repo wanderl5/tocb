@@ -5,12 +5,17 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use tocb::{
+    DEFAULT_FALLBACK_THRESHOLD_BYTES, base64_encode, clipboard_warning, default_fallback_name,
+    osc52_sequence, send_fallback,
+};
+
 const HELP: &str = "\
 tocb - copy file contents to your local clipboard over SSH via OSC 52
 
 Usage:
-  tocb [--quiet] <file>
-  tocb [--quiet] -
+  tocb [--quiet] [--max-osc52-bytes <bytes>] [--fallback <addr>] [--fallback-name <name>] [--fallback-token <token>] <file>
+  tocb [--quiet] [--max-osc52-bytes <bytes>] [--fallback <addr>] [--fallback-name <name>] [--fallback-token <token>] -
   tocb <file>
   tocb -
   some-command | tocb -
@@ -18,6 +23,8 @@ Usage:
 Examples:
   tocb notes.txt
   tocb --quiet notes.txt
+  tocb --fallback 127.0.0.1:18765 large-notes.txt
+  tocb --fallback 127.0.0.1:18765 --max-osc52-bytes 4096 large-notes.txt
   cat /tmp/token.txt | tocb -
 ";
 
@@ -39,6 +46,37 @@ fn run() -> Result<(), AppExit> {
     let args = parse_args(env::args_os().skip(1))?;
     let source = args.source;
     let bytes = read_source(&source)?;
+
+    if should_use_fallback(
+        bytes.len(),
+        args.fallback_addr.as_deref(),
+        args.max_osc52_bytes,
+    ) {
+        let addr = args.fallback_addr.as_deref().unwrap();
+        let threshold = args
+            .max_osc52_bytes
+            .unwrap_or(DEFAULT_FALLBACK_THRESHOLD_BYTES);
+        let fallback_name = args
+            .fallback_name
+            .clone()
+            .unwrap_or_else(|| default_fallback_name(&source.display_name()));
+        let saved_path =
+            send_fallback(addr, args.fallback_token.as_deref(), &fallback_name, &bytes)
+                .map_err(AppExit::Error)?;
+
+        if !args.quiet {
+            eprintln!(
+                "Saved {} bytes from {} to local file {} via receiver {} because payload exceeded {} bytes.",
+                bytes.len(),
+                source.display_name(),
+                saved_path,
+                addr,
+                threshold
+            );
+        }
+        return Ok(());
+    }
+
     let encoded = base64_encode(&bytes);
     let sequence = osc52_sequence(&encoded, env::var_os("TMUX").is_some());
 
@@ -72,6 +110,10 @@ enum AppExit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
     quiet: bool,
+    max_osc52_bytes: Option<usize>,
+    fallback_addr: Option<String>,
+    fallback_name: Option<String>,
+    fallback_token: Option<String>,
     source: Source,
 }
 
@@ -95,12 +137,29 @@ where
     I: Iterator<Item = OsString>,
 {
     let mut quiet = false;
+    let mut max_osc52_bytes = None;
+    let mut fallback_addr = None;
+    let mut fallback_name = None;
+    let mut fallback_token = None;
     let mut source = None;
+    let mut args = args;
 
-    for arg in args {
+    while let Some(arg) = args.next() {
         match arg.to_string_lossy().as_ref() {
             "-h" | "--help" => return Err(AppExit::Help),
             "-q" | "--quiet" => quiet = true,
+            "--max-osc52-bytes" => {
+                let raw = next_value("--max-osc52-bytes", &mut args)?;
+                let parsed = raw.parse::<usize>().map_err(|_| {
+                    AppExit::Error(format!(
+                        "invalid value for --max-osc52-bytes: {raw}\n\n{HELP}"
+                    ))
+                })?;
+                max_osc52_bytes = Some(parsed);
+            }
+            "--fallback" => fallback_addr = Some(next_value("--fallback", &mut args)?),
+            "--fallback-name" => fallback_name = Some(next_value("--fallback-name", &mut args)?),
+            "--fallback-token" => fallback_token = Some(next_value("--fallback-token", &mut args)?),
             "-" if source.is_none() => source = Some(Source::Stdin),
             value if source.is_none() => source = Some(Source::File(PathBuf::from(value))),
             value => {
@@ -113,7 +172,23 @@ where
     }
 
     let source = source.ok_or(AppExit::Help)?;
-    Ok(CliArgs { quiet, source })
+    Ok(CliArgs {
+        quiet,
+        max_osc52_bytes,
+        fallback_addr,
+        fallback_name,
+        fallback_token,
+        source,
+    })
+}
+
+fn next_value<I>(flag: &str, args: &mut I) -> Result<String, AppExit>
+where
+    I: Iterator<Item = OsString>,
+{
+    args.next()
+        .map(|value| value.to_string_lossy().into_owned())
+        .ok_or_else(|| AppExit::Error(format!("missing value for {flag}\n\n{HELP}")))
 }
 
 fn read_source(source: &Source) -> Result<Vec<u8>, AppExit> {
@@ -131,85 +206,20 @@ fn read_source(source: &Source) -> Result<Vec<u8>, AppExit> {
     }
 }
 
-fn osc52_sequence(encoded: &str, in_tmux: bool) -> String {
-    const ST: &str = "\u{1b}\\";
-
-    if in_tmux {
-        format!("\u{1b}Ptmux;\u{1b}\u{1b}]52;c;{encoded}{ST}\u{1b}\\")
-    } else {
-        format!("\u{1b}]52;c;{encoded}{ST}")
-    }
-}
-
-fn clipboard_warning(raw_bytes: usize, base64_bytes: usize) -> &'static str {
-    if raw_bytes >= 8 * 1024 || base64_bytes >= 10 * 1024 {
-        " Large OSC 52 payloads are commonly ignored or truncated by terminals."
-    } else {
-        ""
-    }
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        let block = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-
-        encoded.push(TABLE[((block >> 18) & 0x3f) as usize] as char);
-        encoded.push(TABLE[((block >> 12) & 0x3f) as usize] as char);
-
-        if chunk.len() > 1 {
-            encoded.push(TABLE[((block >> 6) & 0x3f) as usize] as char);
-        } else {
-            encoded.push('=');
-        }
-
-        if chunk.len() > 2 {
-            encoded.push(TABLE[(block & 0x3f) as usize] as char);
-        } else {
-            encoded.push('=');
-        }
-    }
-
-    encoded
+fn should_use_fallback(
+    bytes_len: usize,
+    fallback_addr: Option<&str>,
+    max_osc52_bytes: Option<usize>,
+) -> bool {
+    fallback_addr.is_some()
+        && bytes_len > max_osc52_bytes.unwrap_or(DEFAULT_FALLBACK_THRESHOLD_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AppExit, CliArgs, Source, base64_encode, clipboard_warning, osc52_sequence, parse_args,
-    };
+    use super::{AppExit, CliArgs, Source, parse_args, should_use_fallback};
     use std::ffi::OsString;
     use std::path::PathBuf;
-
-    #[test]
-    fn base64_encodes_full_and_partial_blocks() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn osc52_wraps_for_tmux() {
-        assert_eq!(osc52_sequence("YWJj", false), "\u{1b}]52;c;YWJj\u{1b}\\");
-        assert_eq!(
-            osc52_sequence("YWJj", true),
-            "\u{1b}Ptmux;\u{1b}\u{1b}]52;c;YWJj\u{1b}\\\u{1b}\\"
-        );
-    }
-
-    #[test]
-    fn clipboard_warning_marks_large_payloads() {
-        assert_eq!(clipboard_warning(128, 172), "");
-        assert!(clipboard_warning(9000, 12000).contains("ignored or truncated"));
-    }
 
     #[test]
     fn parse_args_accepts_file_or_stdin() {
@@ -217,6 +227,10 @@ mod tests {
             parse_args(vec![OsString::from("notes.txt")].into_iter()).unwrap(),
             CliArgs {
                 quiet: false,
+                max_osc52_bytes: None,
+                fallback_addr: None,
+                fallback_name: None,
+                fallback_token: None,
                 source: Source::File(PathBuf::from("notes.txt")),
             }
         );
@@ -224,6 +238,10 @@ mod tests {
             parse_args(vec![OsString::from("-")].into_iter()).unwrap(),
             CliArgs {
                 quiet: false,
+                max_osc52_bytes: None,
+                fallback_addr: None,
+                fallback_name: None,
+                fallback_token: None,
                 source: Source::Stdin,
             }
         );
@@ -252,8 +270,69 @@ mod tests {
                 .unwrap(),
             CliArgs {
                 quiet: true,
+                max_osc52_bytes: None,
+                fallback_addr: None,
+                fallback_name: None,
+                fallback_token: None,
                 source: Source::File(PathBuf::from("notes.txt")),
             }
         );
+    }
+
+    #[test]
+    fn parse_args_accepts_fallback_flags() {
+        assert_eq!(
+            parse_args(
+                vec![
+                    OsString::from("--fallback"),
+                    OsString::from("127.0.0.1:18765"),
+                    OsString::from("--max-osc52-bytes"),
+                    OsString::from("4096"),
+                    OsString::from("--fallback-name"),
+                    OsString::from("notes.txt"),
+                    OsString::from("--fallback-token"),
+                    OsString::from("secret"),
+                    OsString::from("-"),
+                ]
+                .into_iter()
+            )
+            .unwrap(),
+            CliArgs {
+                quiet: false,
+                max_osc52_bytes: Some(4096),
+                fallback_addr: Some("127.0.0.1:18765".to_string()),
+                fallback_name: Some("notes.txt".to_string()),
+                fallback_token: Some("secret".to_string()),
+                source: Source::Stdin,
+            }
+        );
+    }
+
+    #[test]
+    fn default_fallback_threshold_keeps_typical_small_text_on_osc52() {
+        assert!(!should_use_fallback(
+            16 * 1024,
+            Some("127.0.0.1:18765"),
+            None
+        ));
+        assert!(should_use_fallback(
+            80 * 1024,
+            Some("127.0.0.1:18765"),
+            None
+        ));
+    }
+
+    #[test]
+    fn explicit_threshold_can_force_earlier_fallback() {
+        assert!(should_use_fallback(
+            5 * 1024,
+            Some("127.0.0.1:18765"),
+            Some(4 * 1024)
+        ));
+    }
+
+    #[test]
+    fn missing_receiver_keeps_large_payload_on_osc52_path() {
+        assert!(!should_use_fallback(512 * 1024, None, None));
     }
 }
